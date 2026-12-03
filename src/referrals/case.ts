@@ -27,6 +27,10 @@ export interface Offer {
     status: 'held' | 'accepted' | 'withdrawn' | 'expired';
     resolvedAt?: Instant;
     reason?: string;
+    /** 由候补优先权发出的邀约会记录来源候补登记。 */
+    waitEntryId?: string;
+    /** 优先权轮到的邀约使用专用额度池。 */
+    pool?: 'general' | 'waitlist';
 }
 
 export interface Case extends RequestInput {
@@ -82,7 +86,8 @@ export function addOffer(record: Case, offer: Offer, now: Instant): Offer {
     if (offer.quote > record.maximumQuote) {
         cap('quote_ceiling', '报价超出企业愿意接受的上限');
     }
-    if (record.offers.some(item => item.providerId === offer.providerId && offerIsLive(item, now))) {
+    if (record.offers.some(item => item.providerId === offer.providerId && offerIsLive(item, now)
+        && !invitationOfSamePlace(item, offer))) {
         conflict('provider_has_offer', '同一机构已有该企业待处理的邀约');
     }
     if (record.offers.filter(item => offerIsLive(item, now)).length >= 3) {
@@ -90,6 +95,11 @@ export function addOffer(record: Case, offer: Offer, now: Instant): Offer {
     }
     record.offers.push(offer);
     return offer;
+}
+
+/** 候补轮到的邀约与通往同一服务名额的其他邀约不算冲突。 */
+function invitationOfSamePlace(left: Offer, right: Offer): boolean {
+    return Boolean(left.waitEntryId && right.waitEntryId && left.slotId === right.slotId);
 }
 
 export function offerIsLive(offer: Offer, now: Instant): boolean {

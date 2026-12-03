@@ -1,4 +1,4 @@
-import { allow, conflict, owner, type Actor, type Instant } from '../rules.js';
+import { allow, conflict, missing, owner, type Actor, type Instant } from '../rules.js';
 import * as catalog from '../providers/catalog.js';
 import * as calendar from '../appointments/calendar.js';
 import { resize } from '../appointments/planning.js';
@@ -6,6 +6,7 @@ import * as funding from '../delivery/funding.js';
 import * as work from '../delivery/work.js';
 import * as referrals from '../referrals/case.js';
 import * as transfers from '../referrals/transfers.js';
+import * as waitlist from '../referrals/waitlist.js';
 import type { State } from '../storage/journal.js';
 import * as input from './inputs.js';
 
@@ -177,6 +178,47 @@ export const mutations: MutationRoute[] = [
             const record = referral(context);
             owner(context.actor, 'enterprise', record.enterpriseId);
             return transfers.accept(context.state, record, referrals.offerById(record, context.ids[1]), context.now);
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/waitlist$/,
+        operation: 'register_waitlist',
+        run: context => {
+            const { state, actor, body, now } = context;
+            const record = referral(context);
+            if (actor.role !== 'desk') {
+                owner(actor, 'enterprise', record.enterpriseId);
+            }
+            return waitlist.register(state, { referralId: record.id, ...input.waitInput(body) }, now);
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/waitlist\/([^/]+)\/withdraw$/,
+        operation: 'withdraw_waitlist',
+        run: context => {
+            const { state, actor, body, now } = context;
+            const record = referral(context);
+            if (actor.role !== 'desk') {
+                owner(actor, 'enterprise', record.enterpriseId);
+            }
+            const entry = waitlist.ofReferral(state, record.id)
+                .find(item => item.id === context.ids[1]) ?? missing('wait_entry_missing', '没有查到该候补登记');
+            return transfers.waitWithdraw(state, entry, now, input.text(body.reason, '撤回理由', 500));
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/waitlist\/([^/]+)\/skip$/,
+        operation: 'skip_waitlist',
+        run: context => {
+            const { state, actor, body, now } = context;
+            allow(actor, 'desk');
+            const entry = waitlist.entryById(state, context.ids[1]);
+            if (entry.referralId !== context.ids[0]) {
+                missing('wait_entry_missing', '没有查到该候补登记');
+            }
+            const result = waitlist.skip(state, entry, now, input.text(body.reason, '跳过理由', 500));
+            waitlist.fillFreePlace(state, entry.slotId, now);
+            return result;
         },
     },
     {

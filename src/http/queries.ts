@@ -6,6 +6,7 @@ import * as funding from '../delivery/funding.js';
 import { paymentDetail } from '../delivery/payment-audit.js';
 import * as referrals from '../referrals/case.js';
 import * as views from '../referrals/views.js';
+import * as waitlist from '../referrals/waitlist.js';
 import type { Journal, State } from '../storage/journal.js';
 import * as input from './inputs.js';
 
@@ -84,6 +85,14 @@ export const queries: QueryRoute[] = [
             const providerId = actor.role === 'provider' ? actor.id : input.optional(parameter(params, 'provider'), item => input.identifier(item, '机构'));
             return calendar.slotsInWindow(state.calendar, instant(parameter(params, 'from'), '起始'),
                 instant(parameter(params, 'to'), '结束'), now, providerId);
+        },
+    },
+    {
+        pattern: /^\/slots\/([^/]+)\/waitlist$/,
+        run: ({ state, actor, ids, now }) => {
+            allow(actor, 'desk');
+            calendar.slotById(state.calendar, ids[0]);
+            return waitlist.queue(state, ids[0], now);
         },
     },
     {

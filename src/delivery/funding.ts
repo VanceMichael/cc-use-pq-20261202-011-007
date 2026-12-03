@@ -10,7 +10,13 @@ export interface ProgramInput {
 
 export interface Program extends ProgramInput {
     archivedAt?: Instant;
+    /** 由本地区另行划给候补办理的专用额度，含在 budget 之内，普通预约不可动用。 */
+    waitlistBudget?: number;
+    /** 候补专用额度中单企业可同时承诺的上限。 */
+    waitlistEnterpriseLimit?: number;
 }
+
+export type FundPool = 'general' | 'waitlist';
 
 export interface Encumbrance {
     id: string;
@@ -21,7 +27,21 @@ export interface Encumbrance {
     paid: number;
     openedAt: Instant;
     outcome: 'reserved' | 'released' | 'settled';
+    pool?: FundPool;
     closedAt?: Instant;
+}
+
+/** 候补优先权期间从专用额度里划出的一段；未兑现即退回。 */
+export interface Earmark {
+    id: string;
+    programId: string;
+    enterpriseId: string;
+    amount: number;
+    pool: FundPool;
+    openedAt: Instant;
+    status: 'active' | 'consumed' | 'released';
+    closedAt?: Instant;
+    reason?: string;
 }
 
 export type EntryKind = 'reserve' | 'release' | 'spend';
@@ -39,6 +59,7 @@ export interface Entry {
 export interface Ledger {
     programs: Record<string, Program>;
     encumbrances: Record<string, Encumbrance>;
+    earmarks: Record<string, Earmark>;
     entries: Entry[];
 }
 
@@ -67,11 +88,12 @@ export function programById(ledger: Ledger, id: string): Program {
     return ledger.programs[id] ?? missing('fund_missing', '没有查到资金计划');
 }
 
-function usedAmounts(ledger: Ledger, programId: string, enterpriseId?: string): Omit<LedgerTotals, 'available'> {
+function usedAmounts(ledger: Ledger, programId: string, enterpriseId: string | undefined, pool: FundPool): Omit<LedgerTotals, 'available'> {
     let reserved = 0;
     let paid = 0;
     for (const record of Object.values(ledger.encumbrances)) {
-        if (record.programId !== programId || (enterpriseId && record.enterpriseId !== enterpriseId)) {
+        if ((record.pool ?? 'general') !== pool || record.programId !== programId
+            || (enterpriseId && record.enterpriseId !== enterpriseId)) {
             continue;
         }
         reserved += record.committed;
@@ -80,18 +102,41 @@ function usedAmounts(ledger: Ledger, programId: string, enterpriseId?: string): 
     return { reserved, paid };
 }
 
-export function totals(ledger: Ledger, programId: string, enterpriseId?: string): LedgerTotals {
+function earmarked(ledger: Ledger, programId: string, pool: FundPool, enterpriseId?: string): number {
+    return Object.values(ledger.earmarks)
+        .filter(item => item.status === 'active' && item.pool === pool && item.programId === programId
+            && (!enterpriseId || item.enterpriseId === enterpriseId))
+        .reduce((sum, item) => sum + item.amount, 0);
+}
+
+function usedAllPools(ledger: Ledger, programId: string, enterpriseId: string): number {
+    const own = Object.values(ledger.encumbrances)
+        .filter(record => record.programId === programId && record.enterpriseId === enterpriseId);
+    const earmarks = Object.values(ledger.earmarks)
+        .filter(item => item.status === 'active' && item.programId === programId && item.enterpriseId === enterpriseId);
+    return own.reduce((sum, record) => sum + record.committed + record.paid, 0)
+        + earmarks.reduce((sum, item) => sum + item.amount, 0);
+}
+
+function waitlistPool(program: Program): number {
+    return Math.min(program.waitlistBudget ?? 0, program.budget);
+}
+
+export function totals(ledger: Ledger, programId: string, enterpriseId?: string, pool: FundPool = 'general'): LedgerTotals {
     const program = programById(ledger, programId);
-    const overall = usedAmounts(ledger, programId);
-    const totalRemaining = program.budget - overall.reserved - overall.paid;
+    const overall = usedAmounts(ledger, programId, undefined, pool);
+    const slice = pool === 'waitlist' ? waitlistPool(program) : program.budget - waitlistPool(program);
+    const remaining = slice - overall.reserved - overall.paid - earmarked(ledger, programId, pool);
     if (!enterpriseId) {
-        return { ...overall, available: program.archivedAt ? 0 : totalRemaining };
+        return { ...overall, available: program.archivedAt ? 0 : Math.max(0, remaining) };
     }
-    const personally = usedAmounts(ledger, programId, enterpriseId);
-    const enterpriseRemaining = program.enterpriseLimit - personally.reserved - personally.paid;
+    const personally = usedAmounts(ledger, programId, enterpriseId, pool);
+    const enterpriseRemaining = program.enterpriseLimit
+        - usedAllPools(ledger, programId, enterpriseId)
+        + (personally.reserved + personally.paid);
     return {
         ...personally,
-        available: program.archivedAt ? 0 : Math.min(enterpriseRemaining, totalRemaining),
+        available: program.archivedAt ? 0 : Math.max(0, Math.min(enterpriseRemaining, remaining)),
     };
 }
 
@@ -100,7 +145,8 @@ export function archiveProgram(ledger: Ledger, id: string, now: Instant): Progra
     if (program.archivedAt) {
         conflict('fund_archived', '该资金计划已经归档');
     }
-    if (totals(ledger, id).reserved) {
+    if (totals(ledger, id).reserved || totals(ledger, id, undefined, 'waitlist').reserved
+        || Object.values(ledger.earmarks).some(item => item.status === 'active')) {
         conflict('fund_live_commitments', '尚有资金占用，无法归档');
     }
     program.archivedAt = now;
@@ -129,14 +175,15 @@ export function quoteFunding(
     year: number,
     enterpriseId: string,
     quote: number,
+    pool: FundPool = 'general',
 ): { programId: string; available: number } {
     const program = Object.values(ledger.programs).find(item => item.district === district && item.year === year);
     if (!program || program.archivedAt) {
         conflict('fund_unavailable', '该服务所属地区和年度没有可用资金计划');
     }
-    const { available } = totals(ledger, program.id, enterpriseId);
+    const { available } = totals(ledger, program.id, enterpriseId, pool);
     if (quote > available) {
-        conflict('limit_exceeded', '企业或地区可用额度不足，无法承诺该报价');
+        conflict('limit_exceeded', pool === 'waitlist' ? '候补专用额度不足，无法承诺该报价' : '企业或地区可用额度不足，无法承诺该报价');
     }
     return { programId: program.id, available };
 }
@@ -148,11 +195,12 @@ export function reserve(
     enterpriseId: string,
     quote: number,
     now: Instant,
+    pool: FundPool = 'general',
 ): Encumbrance {
     if (ledger.encumbrances[id]) {
         conflict('fund_already_reserved', '该预约已有费用承诺');
     }
-    if (quote > totals(ledger, programId, enterpriseId).available) {
+    if (quote > totals(ledger, programId, enterpriseId, pool).available) {
         conflict('limit_exceeded', '资金计划或企业额度已被占用');
     }
     const record: Encumbrance = {
@@ -164,9 +212,55 @@ export function reserve(
         paid: 0,
         openedAt: now,
         outcome: 'reserved',
+        pool,
     };
     ledger.encumbrances[id] = record;
     post(ledger, record, 'reserve', quote, now, '确认服务报价占用额度');
+    return record;
+}
+
+export function openEarmark(
+    ledger: Ledger,
+    id: string,
+    programId: string,
+    enterpriseId: string,
+    amount: number,
+    pool: FundPool,
+    now: Instant,
+): Earmark {
+    if (ledger.earmarks[id]) {
+        conflict('earmark_exists', '该候补专用额度编号已使用');
+    }
+    programById(ledger, programId);
+    if (amount <= 0 || amount > totals(ledger, programId, enterpriseId, pool).available) {
+        conflict('earmark_unavailable', '没有足够的额度可以划给该候补优先权');
+    }
+    const record: Earmark = { id, programId, enterpriseId, amount, pool, openedAt: now, status: 'active' };
+    ledger.earmarks[id] = record;
+    return record;
+}
+
+export function closeEarmark(ledger: Ledger, id: string, now: Instant, reason: string): Earmark {
+    const record = ledger.earmarks[id] ?? missing('earmark_missing', '没有查到候补专用额度');
+    if (record.status === 'consumed') {
+        conflict('earmark_consumed', '已兑现的候补额度保留原有记录');
+    }
+    if (record.status === 'released') {
+        return record;
+    }
+    record.status = 'released';
+    record.closedAt = now;
+    record.reason = reason;
+    return record;
+}
+
+export function consumeEarmark(ledger: Ledger, id: string, now: Instant): Earmark {
+    const record = ledger.earmarks[id] ?? missing('earmark_missing', '没有查到候补专用额度');
+    if (record.status !== 'active') {
+        conflict('earmark_not_live', '该候补专用额度已经处理');
+    }
+    record.status = 'consumed';
+    record.closedAt = now;
     return record;
 }
 
@@ -203,12 +297,21 @@ export function settle(ledger: Ledger, id: string, amount: number, now: Instant,
 export function statement(ledger: Ledger, id: string, enterpriseId?: string) {
     const program = programById(ledger, id);
     const entries = ledger.entries.filter(entry => entry.programId === id && (!enterpriseId || entry.enterpriseId === enterpriseId));
+    const general = totals(ledger, id, enterpriseId);
+    const wait = totals(ledger, id, enterpriseId, 'waitlist');
     return {
         programId: id,
         year: program.year,
         district: program.district,
         archivedAt: program.archivedAt,
-        ...totals(ledger, id, enterpriseId),
+        ...general,
+        available: general.available + wait.available,
+        general: { ...general, budget: program.budget - waitlistPool(program) },
+        waitlist: {
+            budget: waitlistPool(program),
+            ...wait,
+            earmarked: earmarked(ledger, id, 'waitlist', enterpriseId),
+        },
         entries,
     };
 }

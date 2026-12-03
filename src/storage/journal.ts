@@ -8,6 +8,7 @@ import { conflict, timestampOrder, type Actor, type Instant } from '../rules.js'
 import type { Provider } from '../providers/catalog.js';
 import type { Calendar } from '../appointments/calendar.js';
 import type { Case } from '../referrals/case.js';
+import type { WaitEntry } from '../referrals/waitlist.js';
 import type { Ledger } from '../delivery/funding.js';
 import type { Work } from '../delivery/work.js';
 
@@ -23,6 +24,9 @@ export interface State {
     providers: Record<string, Provider>;
     calendar: Calendar;
     cases: Record<string, Case>;
+    waitlist: Record<string, WaitEntry>;
+    /** 每个时段已经进行的候补轮次，用于区分“本轮跳过”与“下次重新考虑”。 */
+    waitRounds: Record<string, number>;
     ledger: Ledger;
     work: Record<string, Work>;
     receipts: Record<string, string>;
@@ -71,7 +75,9 @@ function emptyState(): State {
         providers: {},
         calendar: { slots: {}, holds: {} },
         cases: {},
-        ledger: { programs: {}, encumbrances: {}, entries: [] },
+        waitlist: {},
+        waitRounds: {},
+        ledger: { programs: {}, encumbrances: {}, earmarks: {}, entries: [] },
         work: {},
         receipts: {},
     };

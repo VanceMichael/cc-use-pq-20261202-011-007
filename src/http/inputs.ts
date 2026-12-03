@@ -136,6 +136,22 @@ export function programInput(data: Record<string, unknown>) {
         year: int(data.year, '资金年度', 2020, 2100),
         budget: money(data.budget, '计划额度'),
         enterpriseLimit: money(data.enterpriseLimit, '单企业年度额度'),
+        waitlistBudget: data.waitlistBudget === undefined
+            ? undefined
+            : int(data.waitlistBudget, '候补专用额度', 1, data.budget as number),
+        waitlistEnterpriseLimit: data.waitlistEnterpriseLimit === undefined
+            ? undefined
+            : int(data.waitlistEnterpriseLimit, '候补单企业额度', 1, data.budget as number),
+    };
+}
+
+export function waitInput(data: Record<string, unknown>) {
+    return {
+        id: identifier(data.id, '候补编号'),
+        slotId: identifier(data.slotId, '候补时段'),
+        minutesHeld: data.minutesHeld === undefined
+            ? undefined
+            : int(data.minutesHeld, '优先权分钟数', 1, 1440),
     };
 }
 
